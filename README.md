@@ -34,8 +34,8 @@
                                          ▼
 ┌────────────────────────────────────────────────────────────────────────────┐
 │  source-manager (FastAPI + SQLite + фоновый планировщик)                   │
-│  • Точное вычитание исключений (address_exclude) из ВСЕХ источников        │
-│  • Защита от широких масок (/0–/7) и SSRF                                  │
+│  • Точное вычитание исключений (address_exclude) + fail-closed DNS-кеш     │
+│  • Вырезание SERVER_IP даже из суперсетей + защита от /0–/7, CGNAT и SSRF  │
 │  • Предпросмотр Diff • Ревизии • Бэкапы • /healthz /status.json /metrics   │
 └──────────────┬───────────────────────────────────────────────┬─────────────┘
                │ routes.conf + birdc configure                 │
@@ -64,11 +64,11 @@
 | **Клиентские IP** | Требуется статический белый IP роутера | **Любой динамический IP / Multi-WAN / NAT** + автоочистка зависших `Passive`-сессий от случайных сканеров |
 | **Управление BIRD** | `docker exec` через `/var/run/docker.sock` | **Безопасный Unix-сокет** `/run/bird/bird.ctl` — у веб-панели нет прав доступа к Docker хоста |
 | **Веб-доступ** | Открытый порт на `0.0.0.0` и внешние CDN | **Bind на `127.0.0.1`** по умолчанию (для reverse proxy / туннеля), **HttpOnly + CSRF + Rate-Limit + RBAC**, локальные ассеты |
-| **Исключения** | Поверх кастомных списков или неполные | **Точное вычитание CIDR (`address_exclude`)** из **всех** источников (включая целые страны), по IP и доменам |
-| **Отказоустойчивость** | Перезапись конфига вслепую; сбой источника = пустая таблица | **Атомарный откат** на `routes.last-good.conf`, персистентный **кеш источников (`degraded`-режим)**, защита от `0` маршрутов |
-| **Износ SSD и CPU** | Перезагрузка демона и SQLite каждые 15 мин | **SHA-256 контроль:** если маршруты не изменились — 0 записей в БД и 0 перезагрузок BIRD |
-| **CDN с ротацией IP** | Резолвит 1 IP, доступ отваливается через 5 мин | **Smart-DNS с TTL-кешем ротации** + настраиваемое `/24` расширение для Anycast CDN |
-| **Источники** | Ручное редактирование текстовых файлов | `COUNTRY` (с 5-RIR fallback), `DOMAIN`, `DOMAIN_LIST_URL`, `ASN`, `PREFIX`, `EXTERNAL_URL`, **`GOOGLE` (без Cloud)**, **Bulk-импорт и редактирование** |
+| **Исключения** | Поверх кастомных списков или неполные | **Точное вычитание CIDR (`address_exclude`)** из **всех** источников (включая целые страны); для доменов работает **fail-closed DNS-кеш** (при сбое DNS исключения не пропадают) + автоматическое вырезание `SERVER_IP` даже из `/24`-суперсетей |
+| **Отказоустойчивость** | Перезапись конфига вслепую; сбой источника = пустая таблица | **Атомарный откат** на `routes.last-good.conf`, персистентный **кеш источников (`degraded`-режим)**, all-or-nothing **5-RIR fallback** (неполная выгрузка не затирает `last-good`), защита от `0` маршрутов |
+| **Износ SSD и CPU** | Перезагрузка демона и SQLite каждые 15 мин | **SHA-256 контроль:** если маршруты не изменились — 0 записей в БД и 0 перезагрузок BIRD (включая `degraded`-режим) |
+| **CDN с ротацией IP** | Резолвит 1 IP, доступ отваливается через 5 мин | **Smart-DNS с TTL-кешем ротации**, QPS-лимитером, failover на `NXDOMAIN` и TCP-фоллбеком + настраиваемое `/24` расширение для Anycast CDN |
+| **Источники** | Ручное редактирование текстовых файлов | `COUNTRY` (RIPEstat → IPverse → 5 RIR), `DOMAIN`, `DOMAIN_LIST_URL`, `ASN` (RIPEstat + **RouteViews fallback**), `PREFIX`, `EXTERNAL_URL` (ретраи + pinned-IP против DNS rebinding), **`GOOGLE` (без Cloud)**, **Bulk-импорт и редактирование** |
 | **Контроль изменений** | Применяется «вслепую» | **Предпросмотр Diff (`+добавится / -удалится`)**, **Provenance** (почему IP в фиде или исключён), **30 ревизий** с откатом и **JSON бэкап** |
 | **Наблюдаемость** | Сырые логи контейнера | **`/healthz`, `/status.json`, `/metrics` (Prometheus)**, тихие access-логи (без спама healthcheck) |
 
@@ -78,7 +78,7 @@
 
 #### Системные требования
 - Любой Linux-сервер (**1 vCPU / 512 MB RAM**, Ubuntu 22.04/24.04, Debian 11/12 или Alpine) с Docker Engine и Compose v2.
-- **Порт `179/TCP`** открыт на фаерволе для BGP-сессий от ваших роутеров.
+- **Порт `179/TCP`** доступен для роутеров. **Рекомендация:** лучше пробрасывать BGP внутри отдельного ядерного WireGuard-туннеля (например, `10.99.179.0/30`) и закрыть публичный `179/TCP` в `DOCKER-USER`, чтобы внешние сканеры вообще не доходили до BIRD и не зависеть от смены IP провайдера.
 - **Веб-панель (по умолчанию `127.0.0.1:8080`)** — рекомендуется публиковать **только** через TLS reverse proxy (Nginx / Caddy / Cloudflare Tunnel) либо через приватный VPN.
 
 #### Вариант 1: Автоматический установщик в 1 команду
@@ -123,16 +123,16 @@ docker compose up -d --build
 ### 📖 Возможности веб-панели
 
 1. **Панель (Dashboard):** счётчик активных маршрутов, живой статус BGP-клиентов из BIRD 2 (`Established`, префиксы, аптайм, обновления), распределение масок подсетей, индикатор `Degraded Mode` при сетевых сбоях и журнал операций.
-2. **База маршрутов (Route Explorer):** поиск по CIDR-префиксу, категории, источнику, community и целевому шлюзу; фильтры и сортировка по дате добавления.
+2. **База маршрутов (Route Explorer):** поиск по CIDR-префиксу, **вхождению IP в подсеть** (например, запрос `195.0.0.55` найдёт `195.0.0.0/24`), категории, источнику, community и шлюзу; числовая сортировка IP и сортировка по дате добавления.
 3. **Списки и Smart Add:**
-   - Типы источников: `COUNTRY` (`UA`, `RU`, `PL`, `DE`...), `DOMAIN` (Smart-DNS с кешем ротации), `DOMAIN_LIST_URL` (TXT-список доменов по URL, до 500 доменов с параллельным DNS-резолвом), `ASN` (`AS15169`...), `PREFIX` (CIDR), `EXTERNAL_URL` (TXT-список IP/подсетей по URL), `GOOGLE` (диапазоны Google без Google Cloud).
+   - Типы источников: `COUNTRY` (`UA`, `RU`, `PL`, `DE`...), `DOMAIN` (Smart-DNS с кешем ротации), `DOMAIN_LIST_URL` (TXT-список доменов по URL, до 500 доменов с параллельным DNS-резолвом), `ASN` (`AS15169`..., с фоллбеком на RouteViews API), `PREFIX` (CIDR), `EXTERNAL_URL` (TXT-список IP/подсетей по URL), `GOOGLE` (диапазоны Google без Google Cloud).
    - **Массовое добавление (Bulk):** списки построчно в формате `domain.com` или `Название | domain.com`.
    - **Редактирование (`✎`):** изменение типа, значения, шлюза, BGP community и режима CDN (`auto` / `exact` / `subnet24`) с автосбросом кеша источника.
-   - **Исключения (Exclusions):** IP/CIDR или домены (одиночно и списком), вычитаемые **из всех** источников.
+   - **Исключения (Exclusions):** IP/CIDR или домены (одиночно и списком), вычитаемые **из всех** источников; доменные исключения кешируются и работают в режиме **fail-closed** (временный сбой DNS не «сольёт» исключённый сайт в VPN).
 4. **Инструменты и разведка:**
    - **Универсальный инспектор:** по домену, IP, ASN или стране определяет провайдера, ASN, принадлежность к Anycast CDN и позволяет добавить источник в 1 клик.
    - **Provenance проверка IP:** показывает, включён ли адрес в активный фид, какой источник и с каким community/VPN его добавил, или каким исключением он вырезан.
-5. **Предпросмотр Diff и Настройки:** кнопка **«Предпросмотр (Diff)»** рассчитывает изменения без перезагрузки BIRD и выводит `+добавляемые / -удаляемые` префиксы; в настройках доступны экспорт `.rsc` для MikroTik (Address List), JSON-бэкап/импорт, откат к одной из последних 30 ревизий и управление пользователями (`admin` / `viewer`).
+5. **Предпросмотр Diff и Настройки:** кнопка **«Предпросмотр (Diff)»** рассчитывает изменения без перезагрузки BIRD и выводит `+добавляемые / -удаляемые` префиксы; в настройках доступны **безопасный идемпотентный `.rsc`-экспорт** для MikroTik Address List (обновляет записи без предварительного `remove`, сохраняет ручные записи, снимает `/32`), управление профилями VPN, валидируемый JSON-бэкап/импорт, откат к одной из последних 30 ревизий и управление пользователями (`admin` / `viewer`).
 
 ---
 
@@ -184,7 +184,7 @@ docker compose up -d --build
 Во все примеры встроена защита на стороне роутера: отсекаются `0.0.0.0/0`, маски шире `/8`, приватные/CGNAT-сети (`RFC1918`, `100.64.0.0/10`) и IP самого BGP-сервера.
 
 <details>
-<summary><b>1. MikroTik RouterOS 7 (включая опциональный пример Multi-VPN)</b></summary>
+<summary><b>1a. MikroTik RouterOS 7 (&lt; 7.20, включая Multi-VPN)</b></summary>
 
 ```routeros
 # 1. Защитный фильтр + распределение маршрутов по VPN-туннелям (замените имена интерфейсов на свои)
@@ -200,11 +200,36 @@ add chain=antifilter-in comment="AutoBgpFeed VPN 3 (optional)" disabled=yes \
 add chain=antifilter-in comment="AutoBgpFeed primary VPN" disabled=no \
     rule="if (bgp-communities includes 65000:1000) { set gw wireguard1; accept; } else { reject; }"
 
-# 2. BGP-подключение (для RouterOS 7.20+ предварительно создайте /routing/bgp/instance)
+# 2. BGP Template + Connection (RouterOS 7.1–7.19)
+# Рекомендуется пускать BGP внутри WireGuard-туннеля (remote.address=10.99.179.1, local.address=10.99.179.2)
+/routing/bgp/template
+add name="antifilter" as=64999 router-id=192.168.88.1 routing-table=main
 /routing/bgp/connection
-add name="bgp-feed" remote.address=YOUR_SERVER_IP remote.port=179 remote.as=65000 \
-    as=64999 local.role=ebgp multihop=yes connect=yes listen=no \
-    routing-table=main input.filter=antifilter-in input.limit-process-routes-ipv4=25000 output.filter-chain=discard
+add name="bgp-feed" templates=antifilter remote.address=YOUR_SERVER_IP remote.port=179 remote.as=65000 \
+    local.role=ebgp multihop=yes connect=yes listen=no \
+    input.filter=antifilter-in input.limit-process-routes-ipv4=50000 output.filter-chain=discard
+```
+</details>
+
+<details>
+<summary><b>1b. MikroTik RouterOS 7.20+ (с /routing/bgp/instance)</b></summary>
+
+```routeros
+# 1. Защитный фильтр (тот же, что выше)
+/routing/filter/rule
+add chain=discard disabled=no rule="reject;"
+add chain=antifilter-in comment="AutoBgpFeed safety guard" disabled=no \
+    rule="if (dst == 0.0.0.0/0 || dst-len < 8 || dst in 10.0.0.0/8 || dst in 172.16.0.0/12 || dst in 192.168.0.0/16 || dst in 100.64.0.0/10 || dst in YOUR_SERVER_IP/32) { reject; }"
+add chain=antifilter-in comment="AutoBgpFeed primary VPN" disabled=no \
+    rule="if (bgp-communities includes 65000:1000) { set gw wireguard1; accept; } else { reject; }"
+
+# 2. BGP Instance + Connection (RouterOS 7.20+)
+/routing/bgp/instance
+add name="antifilter" as=64999 router-id=192.168.88.1 routing-table=main
+/routing/bgp/connection
+add name="bgp-feed" instance=antifilter remote.address=YOUR_SERVER_IP remote.port=179 remote.as=65000 \
+    local.role=ebgp multihop=yes connect=yes listen=no \
+    input.filter=antifilter-in input.limit-process-routes-ipv4=50000 output.filter-chain=discard
 ```
 </details>
 
@@ -334,10 +359,10 @@ git pull && docker compose up -d --build
 - **Pure BIRD 2 Dynamic BGP (`neighbor range 0.0.0.0/0 external`)**: supports clients behind dynamic IPs / Multi-WAN / CGNAT, with automatic pruning of stale non-`Established` scanner peers.
 - **No `docker.sock` & Hardened Web UI**: `source-manager` communicates directly via `/run/bird/bird.ctl`, binds to `127.0.0.1` by default (reverse-proxy ready), and enforces signed `HttpOnly`/`SameSite=Lax` sessions, CSRF protection, login rate-limiting, RBAC (`admin` / `viewer`), SSRF guards, and self-hosted UI assets.
 - **Reliable Route Compilation**:
-  - True CIDR subtraction (`address_exclude`) across **all** sources (including country feeds) with IP and domain exclusions.
-  - `MIN_PREFIX_LENGTH=8` broad-prefix guard, atomic `routes.conf` writes, `birdc configure` verification, instant rollback to `routes.last-good.conf`, persistent fallback cache (`degraded` mode), and SHA-256 no-op skip.
-  - Source types: `COUNTRY` (RIPEstat → IPverse → 5 RIR delegated stats), `DOMAIN` (Smart-DNS with rotating-CDN cache + configurable `/24` expansion), `DOMAIN_LIST_URL`, `ASN`, `PREFIX`, `EXTERNAL_URL`, and `GOOGLE` (non-Cloud).
-- **Workflow & Observability**: Diff Preview before applying routes, Bulk add & inline editing, IP Provenance lookup, Multi-VPN routing via BGP communities (`65000:1000`, `65000:102`, `65000:103`), `.rsc` Address List export, revision history, JSON backup/restore, quiet access logs, and `/healthz`, `/status.json`, `/metrics` (Prometheus).
+  - True CIDR subtraction (`address_exclude`) across **all** sources (including country feeds) with IP and **fail-closed cached domain** exclusions, plus automatic `SERVER_IP` carving even out of `/24` supernets.
+  - `MIN_PREFIX_LENGTH=8` & CGNAT overlap guards, atomic `routes.conf` writes, `birdc configure` verification, instant rollback to `routes.last-good.conf`, persistent fallback cache (`degraded` mode), all-or-nothing 5-RIR fallback, and SHA-256 no-op skip.
+  - Source types: `COUNTRY` (RIPEstat → IPverse → 5 RIR delegated stats), `DOMAIN` (Smart-DNS with rotating-CDN cache, QPS rate-limiter, TCP fallback & configurable `/24` expansion), `DOMAIN_LIST_URL`, `ASN` (RIPEstat + RouteViews fallback), `PREFIX`, `EXTERNAL_URL` (bounded retries + pinned-IP SSRF guard), and `GOOGLE` (non-Cloud).
+- **Workflow & Observability**: Diff Preview before applying routes, Bulk add & inline editing, IP/CIDR containment search in Route Explorer, IP Provenance lookup, Multi-VPN routing via BGP communities (`65000:1000`, `65000:102`, `65000:103`), **idempotent `.rsc` Address List export** (add-or-update without wiping manual entries), split RouterOS `<7.20` / `7.20+` templates, revision history, validated JSON backup/restore, quiet access logs, and `/healthz`, `/status.json`, `/metrics` (Prometheus).
 
 ### Quick Start
 
