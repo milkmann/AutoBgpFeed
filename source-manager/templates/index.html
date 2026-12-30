@@ -495,8 +495,8 @@
                     <option value="{{ vp.name }}|{{ vp.community }}">{{ vp.label }}</option>
                   {% endfor %}
                 </select>
-                <input type="hidden" name="gateway" id="bulk-form-gateway" value="wireguard1">
-                <input type="hidden" name="community" id="bulk-form-community" value="65000:1000">
+                <input type="hidden" name="gateway" id="bulk-form-gateway" value="{{ settings.default_gateway or 'wireguard1' }}">
+                <input type="hidden" name="community" id="bulk-form-community" value="{{ server_asn }}:1000">
                 <select name="cdn_mode" class="form-select form-select-sm">
                   <option value="auto" selected>CDN: Auto</option>
                   <option value="exact">CDN: Exact /32</option>
@@ -917,7 +917,7 @@
               <input type="text" name="name" class="form-control form-control-sm" placeholder="Интерфейс (напр. wireguard4)" required>
             </div>
             <div class="col-md-3">
-              <input type="text" name="community" class="form-control form-control-sm" value="{{ server_asn }}:{{ 101 + vpn_profiles|length }}" pattern="[0-9]+:[0-9]+" placeholder="65000:104" required>
+              <input type="text" name="community" class="form-control form-control-sm" value="{{ server_asn }}:{{ next_vpn_comm_id }}" pattern="[0-9]+:[0-9]+" placeholder="{{ server_asn }}:104" required>
             </div>
             <div class="col-md-2">
               <button type="submit" class="btn btn-success btn-sm w-100 fw-semibold">+ Добавить VPN</button>
@@ -965,7 +965,8 @@
             <button type="button" class="btn btn-sm btn-outline-info" onclick="copyActiveRouterConfig()"><i class="bi bi-clipboard"></i> Скопировать</button>
           </div>
           <ul class="nav nav-pills mb-3 gap-2" id="router-config-tabs">
-            <li class="nav-item"><button type="button" class="btn btn-sm btn-action-custom active" onclick="showRouterTab('ros7', this)">MikroTik RouterOS 7</button></li>
+            <li class="nav-item"><button type="button" class="btn btn-sm btn-action-custom active" onclick="showRouterTab('ros7', this)">MikroTik ROS 7 (&lt; 7.20)</button></li>
+            <li class="nav-item"><button type="button" class="btn btn-sm btn-action-custom" onclick="showRouterTab('ros720', this)">MikroTik ROS 7.20+</button></li>
             <li class="nav-item"><button type="button" class="btn btn-sm btn-action-custom" onclick="showRouterTab('ros6', this)">MikroTik RouterOS 6</button></li>
             <li class="nav-item"><button type="button" class="btn btn-sm btn-action-custom" onclick="showRouterTab('keenetic', this)">Keenetic (BIRD2)</button></li>
             <li class="nav-item"><button type="button" class="btn btn-sm btn-action-custom" onclick="showRouterTab('openwrt', this)">OpenWrt / Linux (BIRD2)</button></li>
@@ -974,18 +975,36 @@
           </ul>
           <div class="tab-content bg-black p-3 rounded border border-secondary border-opacity-25">
             <div id="cfg-ros7" class="router-cfg-pane">
-              <pre class="text-info mb-0" style="font-size: 0.85rem; white-space: pre-wrap;" id="code-ros7"><code># 1. Защита от опасных/приватных маршрутов + распределение по VPN-туннелям (RouterOS 7)
+              <pre class="text-info mb-0" style="font-size: 0.85rem; white-space: pre-wrap;" id="code-ros7"><code># 1. Защита от опасных/приватных маршрутов + распределение по VPN-туннелям (RouterOS 7 &lt; 7.20)
 /routing/filter/rule
 add chain=antifilter-in disabled=no rule="if (dst == 0.0.0.0/0 || dst-len &lt; 8 || dst in 10.0.0.0/8 || dst in 172.16.0.0/12 || dst in 192.168.0.0/16 || dst in 100.64.0.0/10 || dst in {{ server_ip }}/32) { reject; }"
 {% for vp in vpn_profiles if vp.community != (server_asn|string ~ ':1000') %}add chain=antifilter-in disabled=no rule="if (bgp-communities includes {{ vp.community }}) { set gw {{ vp.name }}; accept; }"
-{% endfor %}add chain=antifilter-in disabled=no rule="if (bgp-communities includes {{ server_asn }}:1000) { set gw wireguard1; accept; } else { reject; }"
+{% endfor %}add chain=antifilter-in disabled=no rule="if (bgp-communities includes {{ server_asn }}:1000) { set gw {{ settings.default_gateway or 'wireguard1' }}; accept; } else { reject; }"
 add chain=discard disabled=no rule="reject;"
 
-# 2. Подключение к AutoBgpFeed (для RouterOS 7.20+ предварительно создайте /routing/bgp/instance)
+# 2. BGP Template + Connection (RouterOS 7.1–7.19)
+/routing/bgp/template
+add name="antifilter" as=64999 router-id=192.168.88.1 routing-table=main
 /routing/bgp/connection
-add name="bgp-feed" remote.address={{ server_ip }} remote.port=179 remote.as={{ server_asn }} \
-    as=64999 local.role=ebgp multihop=yes connect=yes listen=no \
-    routing-table=main input.filter=antifilter-in input.limit-process-routes-ipv4=25000 output.filter-chain=discard</code></pre>
+add name="bgp-feed" templates=antifilter remote.address={{ server_ip }} remote.port=179 remote.as={{ server_asn }} \
+    local.role=ebgp multihop=yes connect=yes listen=no \
+    input.filter=antifilter-in input.limit-process-routes-ipv4=50000 output.filter-chain=discard</code></pre>
+            </div>
+            <div id="cfg-ros720" class="router-cfg-pane d-none">
+              <pre class="text-info mb-0" style="font-size: 0.85rem; white-space: pre-wrap;" id="code-ros720"><code># 1. Защита от опасных/приватных маршрутов + распределение по VPN-туннелям (RouterOS 7.20+)
+/routing/filter/rule
+add chain=antifilter-in disabled=no rule="if (dst == 0.0.0.0/0 || dst-len &lt; 8 || dst in 10.0.0.0/8 || dst in 172.16.0.0/12 || dst in 192.168.0.0/16 || dst in 100.64.0.0/10 || dst in {{ server_ip }}/32) { reject; }"
+{% for vp in vpn_profiles if vp.community != (server_asn|string ~ ':1000') %}add chain=antifilter-in disabled=no rule="if (bgp-communities includes {{ vp.community }}) { set gw {{ vp.name }}; accept; }"
+{% endfor %}add chain=antifilter-in disabled=no rule="if (bgp-communities includes {{ server_asn }}:1000) { set gw {{ settings.default_gateway or 'wireguard1' }}; accept; } else { reject; }"
+add chain=discard disabled=no rule="reject;"
+
+# 2. BGP Instance + Connection (RouterOS 7.20+)
+/routing/bgp/instance
+add name="antifilter" as=64999 router-id=192.168.88.1 routing-table=main
+/routing/bgp/connection
+add name="bgp-feed" instance=antifilter remote.address={{ server_ip }} remote.port=179 remote.as={{ server_asn }} \
+    local.role=ebgp multihop=yes connect=yes listen=no \
+    input.filter=antifilter-in input.limit-process-routes-ipv4=50000 output.filter-chain=discard</code></pre>
             </div>
             <div id="cfg-ros6" class="router-cfg-pane d-none">
               <pre class="text-info mb-0" style="font-size: 0.85rem; white-space: pre-wrap;" id="code-ros6"><code>/routing filter add chain=antifilter-in prefix=0.0.0.0/0 action=reject

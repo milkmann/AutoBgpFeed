@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import threading
+import time
 
 _BIRD_LOCK = threading.Lock()
 _TERM_RE = re.compile(r"^(0(?!00[12])\d{3}|[89]\d{3}) ")
@@ -25,6 +26,22 @@ def _strip_bird_prefix(raw_line: str) -> str:
     return line
 
 
+def wait_for_bird_socket(timeout: float = 15.0, interval: float = 0.5) -> bool:
+    """Wait until BIRD control socket exists and accepts commands (prevents reboot race)."""
+    deadline = time.monotonic() + max(0.5, timeout)
+    sock_path = get_bird_socket()
+    while time.monotonic() < deadline:
+        if os.path.exists(sock_path):
+            try:
+                ok, _code, _lines = bird_cmd("show status", timeout=2.0)
+                if ok:
+                    return True
+            except Exception:
+                pass
+        time.sleep(interval)
+    return False
+
+
 def bird_cmd(cmd: str, timeout: float = 10.0) -> tuple[bool, str, list[str]]:
     """Send a single command over BIRD's control socket and return (ok, code, lines)."""
     sock_path = get_bird_socket()
@@ -32,26 +49,26 @@ def bird_cmd(cmd: str, timeout: float = 10.0) -> tuple[bool, str, list[str]]:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(sock_path)
-            reader = s.makefile("r", encoding="utf-8", errors="replace")
-            greeting = reader.readline()
-            if not greeting.startswith("0001"):
-                raise RuntimeError(f"Unexpected BIRD greeting: {greeting.strip()}")
+            with s.makefile("r", encoding="utf-8", errors="replace") as reader:
+                greeting = reader.readline()
+                if not greeting.startswith("0001"):
+                    raise RuntimeError(f"Unexpected BIRD greeting: {greeting.strip()}")
 
-            s.sendall((cmd.strip() + "\n").encode("utf-8"))
-            lines: list[str] = []
-            terminal_code = "9999"
-            while True:
-                raw = reader.readline()
-                if not raw:
-                    break
-                lines.append(_strip_bird_prefix(raw))
-                match = _TERM_RE.match(raw)
-                if match:
-                    terminal_code = match.group(1)
-                    break
+                s.sendall((cmd.strip() + "\n").encode("utf-8"))
+                lines: list[str] = []
+                terminal_code = "9999"
+                while True:
+                    raw = reader.readline()
+                    if not raw:
+                        break
+                    lines.append(_strip_bird_prefix(raw))
+                    match = _TERM_RE.match(raw)
+                    if match:
+                        terminal_code = match.group(1)
+                        break
 
-            ok = not terminal_code.startswith(("8", "9"))
-            return ok, terminal_code, lines
+                ok = not terminal_code.startswith(("8", "9"))
+                return ok, terminal_code, lines
 
 
 def bird_configure() -> str:

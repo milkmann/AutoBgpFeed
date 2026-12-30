@@ -29,10 +29,20 @@ from .auth import (
     require_user,
     verify_csrf,
 )
-from .bird_client import bird_cleanup_stale_peers, bird_peers, bird_route_count, bird_status
-from .db import DEFAULT_VPN_PROFILES, get_db, get_settings, hash_password, init_db, set_settings, verify_password
+from .bird_client import bird_cleanup_stale_peers, bird_peers, bird_route_count, bird_status, wait_for_bird_socket
+from .db import (
+    DEFAULT_VPN_PROFILES,
+    get_db,
+    get_default_vpn_profiles,
+    get_settings,
+    hash_password,
+    init_db,
+    set_settings,
+    verify_password,
+)
 from .engine import (
     ALLOWED_SOURCE_TYPES,
+    _REBUILD_LOCK,
     apply_preview,
     check_ip_in_feed,
     create_preview,
@@ -83,8 +93,45 @@ def _install_access_log_filter() -> None:
         access_logger.addFilter(PollingAccessFilter())
 
 
+_REBUILD_PENDING = False
+_REBUILD_FORCE_DL = False
+_REBUILD_FORCE_RL = False
+_REBUILD_TASK: asyncio.Task | None = None
+
+
+async def _run_coalesced_rebuilds() -> None:
+    global _REBUILD_PENDING, _REBUILD_FORCE_DL, _REBUILD_FORCE_RL, _REBUILD_TASK
+    try:
+        while _REBUILD_PENDING:
+            fd, fr = _REBUILD_FORCE_DL, _REBUILD_FORCE_RL
+            _REBUILD_PENDING = False
+            _REBUILD_FORCE_DL = False
+            _REBUILD_FORCE_RL = False
+            try:
+                await asyncio.to_thread(rebuild_all, fd, fr)
+            except Exception as exc:
+                await asyncio.to_thread(log_msg, f"Ошибка фоновой пересборки маршрутов: {exc}", "ERROR")
+    finally:
+        _REBUILD_TASK = None
+
+
+def _schedule_rebuild(force_download: bool = False, force_reload: bool = False) -> None:
+    """Coalesce rapid mutation-triggered rebuilds into a single sequential background worker."""
+    global _REBUILD_PENDING, _REBUILD_FORCE_DL, _REBUILD_FORCE_RL, _REBUILD_TASK
+    _REBUILD_PENDING = True
+    _REBUILD_FORCE_DL = _REBUILD_FORCE_DL or force_download
+    _REBUILD_FORCE_RL = _REBUILD_FORCE_RL or force_reload
+    if _REBUILD_TASK is None or _REBUILD_TASK.done():
+        _REBUILD_TASK = asyncio.create_task(_run_coalesced_rebuilds())
+
+
+def _cleanup_stale_peers_locked(stale_seconds: int = 300) -> list[dict]:
+    with _REBUILD_LOCK:
+        return bird_cleanup_stale_peers(stale_seconds)
+
+
 async def _cleanup_zombie_peers_once() -> None:
-    cleaned = await asyncio.to_thread(bird_cleanup_stale_peers, 300)
+    cleaned = await asyncio.to_thread(_cleanup_stale_peers_locked, 300)
     if cleaned:
         desc = ", ".join(f"{p['name']} ({p['ip']})" for p in cleaned)
         await asyncio.to_thread(log_msg, f"Очищено неактивных BGP-пиров ({len(cleaned)}): {desc}", "INFO")
@@ -93,6 +140,7 @@ async def _cleanup_zombie_peers_once() -> None:
 async def _initial_build_task() -> None:
     await asyncio.sleep(1)
     try:
+        await asyncio.to_thread(wait_for_bird_socket, 15.0)
         await _cleanup_zombie_peers_once()
         await asyncio.to_thread(rebuild_all, False, False)
     except Exception as exc:
@@ -109,18 +157,21 @@ async def _bird_maintenance_task() -> None:
 
 
 async def _scheduler_task() -> None:
-    cycle = 0
     while True:
         try:
             settings = await asyncio.to_thread(get_settings)
             interval = max(60, int(settings.get("update_interval_sec", "900")))
+            last_country_ts = int(settings.get("last_country_refresh_ts", "0") or "0")
         except Exception:
             interval = 900
+            last_country_ts = 0
         await asyncio.sleep(interval)
-        cycle += 1
-        force_full = (cycle % 96) == 0  # Full country refresh once per ~24h
+        now_ts = int(time.time())
+        force_full = (now_ts - last_country_ts) >= 86400
         try:
             await asyncio.to_thread(rebuild_all, force_full, False)
+            if force_full:
+                await asyncio.to_thread(set_settings, {"last_country_refresh_ts": str(now_ts)})
         except Exception as exc:
             log_msg(f"Ошибка фонового обновления: {exc}", "ERROR")
 
@@ -169,6 +220,7 @@ def _gather_operational_status() -> dict:
         err_rows = conn.execute(
             "SELECT name, error FROM sources WHERE enabled = 1 AND status = 'error' ORDER BY id ASC"
         ).fetchall()
+        enabled_sources_count = int(conn.execute("SELECT COUNT(*) FROM sources WHERE enabled = 1").fetchone()[0])
     finally:
         conn.close()
 
@@ -178,8 +230,9 @@ def _gather_operational_status() -> dict:
     anomaly = bool(stats.get("anomaly"))
     anomaly_reason = stats.get("anomaly_reason") or ""
     route_delta_pct = float(stats.get("route_delta_pct") or 0.0)
-    final_count = int(stats.get("final_count") or live_routes or 0)
-    ok = bird_up and (live_routes > 0 or final_count == 0)
+    final_count = int(stats.get("final_count") or 0)
+    routes_reported = live_routes if bird_up else final_count
+    ok = bird_up and (live_routes > 0 or enabled_sources_count == 0)
 
     issue_parts = []
     if stats.get("degraded_reason"):
@@ -208,7 +261,7 @@ def _gather_operational_status() -> dict:
     return {
         "ok": ok,
         "bird_up": bird_up,
-        "routes": live_routes or final_count,
+        "routes": routes_reported,
         "peers_total": len(peers),
         "peers_established": established,
         "degraded": degraded,
@@ -354,8 +407,22 @@ def _load_dashboard_context(user: dict) -> dict:
 
     try:
         vpn_profiles = json.loads(settings.get("vpn_profiles") or "[]")
+        if not isinstance(vpn_profiles, list) or not vpn_profiles:
+            vpn_profiles = get_default_vpn_profiles(get_server_asn(), settings.get("default_gateway", "wireguard1"))
     except Exception:
-        vpn_profiles = DEFAULT_VPN_PROFILES
+        vpn_profiles = get_default_vpn_profiles(get_server_asn(), settings.get("default_gateway", "wireguard1"))
+
+    used_comm_ids = []
+    for vp in vpn_profiles:
+        c = str(vp.get("community") or "")
+        if ":" in c:
+            try:
+                cid = int(c.split(":", 1)[1])
+                if cid != 1000:
+                    used_comm_ids.append(cid)
+            except ValueError:
+                pass
+    next_vpn_comm_id = (max(used_comm_ids) + 1) if used_comm_ids else 102
 
     b_stat = bird_status()
     peers = bird_peers() if b_stat.get("up") else []
@@ -380,6 +447,7 @@ def _load_dashboard_context(user: dict) -> dict:
         "users_list": users_list,
         "settings": settings,
         "vpn_profiles": vpn_profiles,
+        "next_vpn_comm_id": next_vpn_comm_id,
         "revisions": revisions,
     }
 
@@ -556,7 +624,7 @@ async def add_source(
 
     await asyncio.to_thread(_insert)
     log_msg(f"Пользователь {user['username']} добавил источник: {name_clean} ({s_type}: {val_clean} -> {gw_clean})", "INFO")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#sources", status_code=303)
 
 
@@ -611,7 +679,7 @@ async def bulk_add_sources(
 
     await asyncio.to_thread(_insert_bulk)
     log_msg(f"Пользователь {user['username']} массово добавил {len(parsed_rows)} источников ({s_type})", "INFO")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#sources", status_code=303)
 
 
@@ -658,7 +726,7 @@ async def update_source(
     if not ok:
         raise HTTPException(status_code=404, detail="Источник не найден")
     log_msg(f"Пользователь {user['username']} обновил источник #{source_id}: {name_clean} -> {gw_clean} ({comm_clean})", "INFO")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#sources", status_code=303)
 
 
@@ -677,7 +745,7 @@ async def toggle_source(source_id: int, user: dict = Depends(verify_csrf)):
             conn.close()
 
     await asyncio.to_thread(_toggle)
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#sources", status_code=303)
 
 
@@ -692,11 +760,12 @@ async def delete_source(source_id: int, user: dict = Depends(verify_csrf)):
             with conn:
                 save_revision("delete_source", f"ID {source_id}", conn=conn)
                 conn.execute("DELETE FROM sources WHERE id = ?", (source_id,))
+            invalidate_source_cache(source_id)
         finally:
             conn.close()
 
     await asyncio.to_thread(_delete)
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#sources", status_code=303)
 
 
@@ -728,7 +797,7 @@ async def add_exclusion(
 
     await asyncio.to_thread(_insert)
     log_msg(f"Пользователь {user['username']} добавил исключение: {name} ({t_clean}: {value})", "INFO")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#exclusions", status_code=303)
 
 
@@ -776,7 +845,7 @@ async def bulk_add_exclusions(
 
     await asyncio.to_thread(_insert_bulk)
     log_msg(f"Пользователь {user['username']} массово добавил {len(parsed)} исключений ({t_clean})", "INFO")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#exclusions", status_code=303)
 
 
@@ -794,7 +863,7 @@ async def toggle_exclusion(exc_id: int, user: dict = Depends(verify_csrf)):
             conn.close()
 
     await asyncio.to_thread(_toggle)
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#exclusions", status_code=303)
 
 
@@ -813,7 +882,7 @@ async def delete_exclusion(exc_id: int, user: dict = Depends(verify_csrf)):
             conn.close()
 
     await asyncio.to_thread(_delete)
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#exclusions", status_code=303)
 
 
@@ -845,7 +914,7 @@ async def api_apply_preview(preview_id: str, user: dict = Depends(verify_csrf)):
 async def manual_rebuild(request: Request, user: dict = Depends(verify_csrf)):
     if user.get("role") != "admin":
         raise HTTPException(status_code=403, detail="Admin privileges required")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, True, True))
+    _schedule_rebuild(True, True)
     if "application/json" in request.headers.get("accept", ""):
         return {"ok": True, "message": "Запущено обновление маршрутов"}
     return RedirectResponse(url="/", status_code=303)
@@ -889,7 +958,7 @@ async def api_backup_import(file: UploadFile = File(...), user: dict = Depends(v
         await asyncio.to_thread(import_config_backup, payload)
     except Exception as exc:
         return JSONResponse({"error": f"Ошибка импорта: {exc}"}, status_code=400)
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, True))
+    _schedule_rebuild(False, True)
     return {"ok": True, "message": "Конфигурация импортирована, запущена пересборка маршрутов."}
 
 
@@ -906,7 +975,7 @@ async def api_restore_revision(rev_id: int, user: dict = Depends(verify_csrf)):
         await asyncio.to_thread(restore_revision, rev_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, True))
+    _schedule_rebuild(False, True)
     return RedirectResponse(url="/#settings", status_code=303)
 
 
@@ -930,7 +999,7 @@ async def api_update_settings(
     }
     await asyncio.to_thread(set_settings, updates)
     log_msg(f"Пользователь {user['username']} обновил настройки генератора", "INFO")
-    asyncio.create_task(asyncio.to_thread(rebuild_all, False, False))
+    _schedule_rebuild(False, False)
     return RedirectResponse(url="/#settings", status_code=303)
 
 

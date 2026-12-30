@@ -515,3 +515,134 @@ def test_route_anomaly_error_sources_and_flags(isolated_env):
         metrics_txt = client.get("/metrics").text
         assert "autobgp_error_sources 1" in metrics_txt
         assert "autobgp_route_anomaly 1" in metrics_txt
+
+
+def test_server_ip_supernet_exclusion_and_cgnat_overlap(isolated_env, monkeypatch):
+    # CGNAT overlap must be rejected even with allow_broad=True
+    assert engine.is_valid_ipv4_net("100.0.0.0/8", min_prefix_length=1, allow_broad=True) is None
+
+    # A public /24 supernet containing SERVER_IP (82.27.2.41) must have 82.27.2.41/32 carved out!
+    monkeypatch.setenv("SERVER_IP", "82.27.2.41")
+    conn = db.get_db()
+    with conn:
+        conn.execute("DELETE FROM sources")
+        conn.execute(
+            "INSERT INTO sources (name, type, value, enabled, community, gateway) VALUES ('SrvNet', 'PREFIX', '82.27.2.0/24', 1, '65000:1000', 'wireguard1')"
+        )
+    conn.close()
+
+    snap = engine.build_candidate_snapshot(force_download=False)
+    assert len(snap["prefixes"]) > 1
+    assert all(ipaddress.IPv4Address("82.27.2.41") not in ipaddress.IPv4Network(p) for p in snap["prefixes"])
+    assert any(ipaddress.IPv4Address("82.27.2.42") in ipaddress.IPv4Network(p) for p in snap["prefixes"])
+
+
+def test_domain_exclusion_cache_and_fail_closed(isolated_env):
+    data_dir, gen_dir = isolated_env
+    conn = db.get_db()
+    with conn:
+        conn.execute("DELETE FROM sources")
+        conn.execute(
+            "INSERT INTO sources (name, type, value, enabled, community, gateway) VALUES ('Net', 'PREFIX', '91.0.0.0/24', 1, '65000:1000', 'wireguard1')"
+        )
+        conn.execute("INSERT INTO exclusions (name, type, value, enabled) VALUES ('Bank', 'DOMAIN', 'bank.example.com', 1)")
+    conn.close()
+
+    # First build succeeds and caches bank.example.com -> 91.0.0.5
+    with patch.object(engine, "resolve_domain_ips", return_value={"91.0.0.5"}), \
+         patch.object(engine, "bird_configure", return_value="OK"), \
+         patch.object(engine, "bird_route_count", return_value=0):
+        snap1 = engine.build_candidate_snapshot(force_download=False)
+        assert not snap1["exclusion_errors"]
+        assert all(ipaddress.IPv4Address("91.0.0.5") not in ipaddress.IPv4Network(p) for p in snap1["prefixes"])
+        engine.apply_snapshot(snap1)
+
+    # Transient DNS failure: must still exclude 91.0.0.5 from dns_cache!
+    with patch.object(engine, "resolve_domain_ips", return_value=set()):
+        snap2 = engine.build_candidate_snapshot(force_download=False)
+        assert not snap2["exclusion_errors"]
+        assert all(ipaddress.IPv4Address("91.0.0.5") not in ipaddress.IPv4Network(p) for p in snap2["prefixes"])
+
+    # If DNS fails AND cache is empty -> fail-closed (preserves last-good, does NOT reload BIRD)
+    conn = db.get_db()
+    with conn:
+        conn.execute("DELETE FROM dns_cache")
+    conn.close()
+
+    with patch.object(engine, "resolve_domain_ips", return_value=set()), \
+         patch.object(engine, "bird_configure") as mock_cfg, \
+         patch.object(engine, "bird_route_count", return_value=len(snap1["prefixes"])):
+        snap3 = engine.build_candidate_snapshot(force_download=False)
+        assert snap3["exclusion_errors"]
+        res3 = engine.apply_snapshot(snap3, force_reload=True)
+        assert res3["changed"] is False
+        assert res3["degraded"] is True
+        assert mock_cfg.call_count == 0
+
+
+def test_idempotent_rsc_export_and_cidr_search(isolated_env):
+    conn = db.get_db()
+    with conn:
+        conn.execute("DELETE FROM sources")
+        conn.execute(
+            "INSERT INTO sources (name, type, value, enabled, community, gateway) VALUES ('Host', 'PREFIX', '8.8.4.4/32', 1, '65000:1000', 'wireguard1')"
+        )
+        conn.execute(
+            "INSERT INTO sources (name, type, value, enabled, community, gateway) VALUES ('Net', 'PREFIX', '195.0.0.0/24', 1, '65000:1000', 'wireguard1')"
+        )
+    conn.close()
+
+    with patch.object(engine, "bird_configure", return_value="OK"), \
+         patch.object(engine, "bird_route_count", return_value=0):
+        snap = engine.build_candidate_snapshot(force_download=False)
+        engine.apply_snapshot(snap)
+
+    rsc = engine.export_mikrotik_rsc("my_list")
+    assert "\r\n" in rsc
+    assert "address=8.8.4.4]" in rsc  # /32 stripped
+    assert "address=8.8.4.4/32" not in rsc
+    assert ":if ([:len [find" in rsc
+    # Trailing remove must come AFTER add lines
+    assert rsc.rfind("remove [find") > rsc.rfind("add list=")
+
+    # CIDR overlap search: 195.0.0.55 matches 195.0.0.0/24
+    res = engine.search_routes_in_cache(query="195.0.0.55")
+    assert res["total"] == 1
+    assert res["items"][0]["prefix"] == "195.0.0.0/24"
+
+
+def test_five_rir_all_or_nothing_and_settings_validation(isolated_env):
+    data_dir, _ = isolated_env
+    ru_cache = data_dir / "last-good" / "ru_prefixes.txt"
+    ru_cache.parent.mkdir(parents=True, exist_ok=True)
+    ru_cache.write_text("91.0.0.0/24\n", encoding="utf-8")
+
+    def partial_fail(url, **kwargs):
+        if "arin" in url:
+            raise RuntimeError("ARIN down")
+        if "ripencc" in url:
+            return "ripencc|RU|ipv4|195.0.0.0|256|20200101|allocated\n"
+        raise RuntimeError("primary down")
+
+    with patch.object(engine, "_safe_http_get_text", side_effect=partial_fail):
+        with pytest.raises(RuntimeError):
+            engine.fetch_country_prefixes("RU", force_download=True)
+    # last-good must NOT be overwritten on partial RIR failure
+    assert ru_cache.read_text(encoding="utf-8").strip() == "91.0.0.0/24"
+
+    # Settings validation on backup import rejects broken values
+    with pytest.raises(ValueError):
+        engine.import_config_backup({"sources": [], "exclusions": [], "settings": {"min_prefix_length": "not-an-int"}})
+    with pytest.raises(ValueError):
+        engine.import_config_backup({"sources": [], "exclusions": [], "settings": {"vpn_profiles": "not-json"}})
+
+
+def test_asn_routeviews_fallback(isolated_env):
+    def fake_get(url, **kwargs):
+        if "stat.ripe.net" in url:
+            raise RuntimeError("RIPEstat timeout")
+        return json.dumps([{"prefix": "8.8.8.0/24"}])
+
+    with patch.object(engine, "_safe_http_get_text", side_effect=fake_get):
+        res = engine.fetch_asn("15169")
+    assert res == ["8.8.8.0/24"]

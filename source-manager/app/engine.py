@@ -25,6 +25,28 @@ MAX_DOMAINS_PER_URL_LIST = 500
 _REBUILD_LOCK = threading.Lock()
 _CLOUDFLARE_LOCK = threading.Lock()
 
+
+class QueryRateLimiter:
+    """Thread-safe token-interval rate limiter for outbound DNS queries."""
+
+    def __init__(self, max_qps: float = 25.0):
+        self._interval = 1.0 / max(1.0, float(max_qps))
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def acquire(self) -> float:
+        with self._lock:
+            now = time.monotonic()
+            wait = max(0.0, self._next_allowed - now)
+            self._next_allowed = max(now, self._next_allowed) + self._interval
+        if wait > 0:
+            time.sleep(wait)
+        return wait
+
+
+_DNS_RATE_LIMITER = QueryRateLimiter(max_qps=25.0)
+_SERVER_IP_CACHE: tuple[str, float, list[ipaddress.IPv4Network]] = ("", 0.0, [])
+
 CLOUDFLARE_NETWORKS = [
     ipaddress.IPv4Network("173.245.48.0/20"),
     ipaddress.IPv4Network("103.21.244.0/22"),
@@ -227,6 +249,33 @@ def _is_unsafe_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     return False
 
 
+def _get_server_ip_networks() -> list[ipaddress.IPv4Network]:
+    """Resolve SERVER_IP (literal IPv4 or hostname) to /32 networks for supernet-safe self-route exclusion."""
+    global _SERVER_IP_CACHE
+    server_ip = get_server_ip()
+    if not server_ip:
+        return []
+    try:
+        addr = ipaddress.IPv4Address(server_ip)
+        return [ipaddress.IPv4Network(f"{addr}/32")]
+    except ValueError:
+        pass
+    cached_host, cached_ts, cached_nets = _SERVER_IP_CACHE
+    now = time.monotonic()
+    if cached_host == server_ip and (now - cached_ts) < 300.0 and cached_nets:
+        return list(cached_nets)
+    nets: list[ipaddress.IPv4Network] = []
+    try:
+        for ip_obj in _resolve_host_ips(server_ip):
+            if ip_obj.version == 4:
+                nets.append(ipaddress.IPv4Network(f"{ip_obj}/32"))
+    except Exception:
+        pass
+    if nets:
+        _SERVER_IP_CACHE = (server_ip, now, nets)
+    return nets
+
+
 def is_valid_ipv4_net(
     cidr_str: str,
     min_prefix_length: int | None = None,
@@ -242,17 +291,12 @@ def is_valid_ipv4_net(
         return None
     if net.is_private or net.is_loopback or net.is_link_local or net.is_multicast or net.is_reserved or net.is_unspecified:
         return None
-    if net.overlaps(CGNAT_NETWORK) and net.subnet_of(CGNAT_NETWORK):
+    if net.overlaps(CGNAT_NETWORK):
         return None
 
-    server_ip = get_server_ip()
-    if server_ip:
-        try:
-            srv_addr = ipaddress.IPv4Address(server_ip)
-            if net.prefixlen == 32 and srv_addr in net:
-                return None
-        except ValueError:
-            pass
+    for srv_net in _get_server_ip_networks():
+        if net.prefixlen == 32 and srv_net.network_address in net:
+            return None
 
     min_len = get_min_prefix_length() if min_prefix_length is None else min_prefix_length
     if not allow_broad and net.prefixlen < min_len:
@@ -272,8 +316,8 @@ def _resolve_host_ips(hostname: str) -> list[ipaddress.IPv4Address | ipaddress.I
     return ips
 
 
-def validate_external_url(url: str) -> str:
-    """Allow only public http/https URLs and block SSRF to loopback, private, link-local, or metadata hosts."""
+def _validate_and_resolve_external_url(url: str) -> tuple[str, str | None]:
+    """Validate URL against SSRF and return (clean_url, pinned_ip_or_none) to prevent DNS rebinding TOCTOU."""
     clean = (url or "").strip()
     parsed = urllib.parse.urlparse(clean)
     if parsed.scheme.lower() not in ("http", "https"):
@@ -285,12 +329,11 @@ def validate_external_url(url: str) -> str:
     if hostname.lower() in ("localhost", "localhost.localdomain"):
         raise ValueError("Localhost URLs are forbidden")
 
-    # Literal IP check first
     try:
         ip_obj = ipaddress.ip_address(hostname)
         if _is_unsafe_ip(ip_obj):
             raise ValueError(f"Target IP {ip_obj} is private/reserved")
-        return clean
+        return clean, str(ip_obj)
     except ValueError as exc:
         if "private/reserved" in str(exc):
             raise
@@ -301,25 +344,92 @@ def validate_external_url(url: str) -> str:
     for ip_obj in resolved:
         if _is_unsafe_ip(ip_obj):
             raise ValueError(f"Target host resolves to forbidden IP {ip_obj}")
+    ipv4_first = next((str(ip) for ip in resolved if ip.version == 4), str(resolved[0]))
+    return clean, ipv4_first
+
+
+def validate_external_url(url: str) -> str:
+    """Allow only public http/https URLs and block SSRF to loopback, private, link-local, or metadata hosts."""
+    clean, _ = _validate_and_resolve_external_url(url)
     return clean
 
 
-def _safe_http_get_text(url: str, timeout: float = 12.0, validate_ssrf: bool = True) -> str:
-    current_url = validate_external_url(url) if validate_ssrf else url
-    headers = {"User-Agent": "AutoBgpFeed/2.0"}
-    with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
-        for _ in range(4):
-            resp = client.get(current_url)
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location")
-                if not loc:
-                    break
-                next_url = urllib.parse.urljoin(current_url, loc)
-                current_url = validate_external_url(next_url) if validate_ssrf else next_url
+def _build_pinned_request(url: str, pinned_ip: str | None) -> tuple[str, dict[str, str], dict]:
+    if not pinned_ip:
+        return url, {}, {}
+    parsed = urllib.parse.urlparse(url)
+    hostname = parsed.hostname or ""
+    if not hostname:
+        return url, {}, {}
+    try:
+        ipaddress.ip_address(hostname)
+        return url, {}, {}
+    except ValueError:
+        pass
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = f"{ip_host}:{parsed.port}" if parsed.port else ip_host
+    pinned_url = urllib.parse.urlunparse(parsed._replace(netloc=netloc))
+    host_header = f"{hostname}:{parsed.port}" if parsed.port else hostname
+    extensions = {"sni_hostname": hostname} if parsed.scheme.lower() == "https" else {}
+    return pinned_url, {"Host": host_header}, extensions
+
+
+def _safe_http_get_text(
+    url: str,
+    timeout: float = 12.0,
+    validate_ssrf: bool = True,
+    retries: int = 2,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> str:
+    last_exc: Exception | None = None
+    attempts = max(1, int(retries) + 1)
+    for attempt in range(attempts):
+        try:
+            current_url, pinned_ip = (
+                _validate_and_resolve_external_url(url) if validate_ssrf else (url, None)
+            )
+            headers = {"User-Agent": "AutoBgpFeed/2.4"}
+            with httpx.Client(timeout=timeout, follow_redirects=False, headers=headers) as client:
+                for _ in range(4):
+                    req_url, extra_headers, extensions = _build_pinned_request(current_url, pinned_ip)
+                    with client.stream("GET", req_url, headers=extra_headers, extensions=extensions) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location")
+                            if not loc:
+                                break
+                            next_url = urllib.parse.urljoin(current_url, loc)
+                            current_url, pinned_ip = (
+                                _validate_and_resolve_external_url(next_url) if validate_ssrf else (next_url, None)
+                            )
+                            continue
+                        if resp.status_code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
+                            raise httpx.HTTPStatusError(
+                                f"Transient HTTP {resp.status_code}",
+                                request=resp.request,
+                                response=resp,
+                            )
+                        resp.raise_for_status()
+                        chunks: list[bytes] = []
+                        total = 0
+                        for chunk in resp.iter_bytes():
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise ValueError(f"Response exceeded {max_bytes} bytes limit for {url}")
+                            chunks.append(chunk)
+                        encoding = resp.encoding or "utf-8"
+                        return b"".join(chunks).decode(encoding, errors="replace")
+            raise RuntimeError(f"Too many redirects fetching {url}")
+        except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+            last_exc = exc
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (429, 500, 502, 503, 504):
+                raise
+            if attempt + 1 < attempts:
+                time.sleep(0.5 * (2**attempt))
                 continue
-            resp.raise_for_status()
-            return resp.text
-    raise RuntimeError(f"Too many redirects fetching {url}")
+            raise
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"Failed fetching {url}")
 
 
 def subtract_networks(
@@ -431,6 +541,7 @@ def fetch_country_prefixes(
     force_download: bool = False,
     min_prefix_length: int | None = None,
     allow_broad: bool = False,
+    rir_cache: dict[str, str] | None = None,
 ) -> list[str]:
     cc = country_code.strip().upper()
     cache_file = os.path.join(get_data_dir(), "last-good", f"{cc.lower()}_prefixes.txt")
@@ -444,6 +555,7 @@ def fetch_country_prefixes(
             return cached
 
     nets: list[ipaddress.IPv4Network] = []
+    errors: list[str] = []
 
     # 1) Primary: RIPE Stat country resource list
     try:
@@ -454,6 +566,7 @@ def fetch_country_prefixes(
             if net:
                 nets.append(net)
     except Exception as e:
+        errors.append(f"RIPEstat: {e}")
         log_msg(f"RIPEstat для страны {cc} недоступен ({e}), пробуем IPverse...", "WARN")
 
     # 2) Secondary: IPverse
@@ -468,24 +581,39 @@ def fetch_country_prefixes(
                     if net:
                         nets.append(net)
         except Exception as e:
+            errors.append(f"IPverse: {e}")
             log_msg(f"IPverse для страны {cc} недоступен ({e}), пробуем 5 RIR delegated...", "WARN")
 
-    # 3) Fallback: all 5 delegated RIR stats via summarize_address_range
+    # 3) Fallback: all-or-nothing 5 delegated RIR stats via summarize_address_range
     if not nets:
         delegated_nets: list[ipaddress.IPv4Network] = []
+        rir_failed: list[str] = []
         for registry in DELEGATED_REGISTRIES:
             try:
-                url = f"{DELEGATED_BASE_URL}/{registry}/delegated-{registry}-latest"
-                text = _safe_http_get_text(url, timeout=20.0, validate_ssrf=False)
+                if rir_cache is not None and registry in rir_cache:
+                    text = rir_cache[registry]
+                else:
+                    url = f"{DELEGATED_BASE_URL}/{registry}/delegated-{registry}-latest"
+                    text = _safe_http_get_text(url, timeout=25.0, validate_ssrf=False, max_bytes=64 * 1024 * 1024)
+                    if rir_cache is not None:
+                        rir_cache[registry] = text
                 delegated_nets.extend(parse_delegated_stats(text, cc, min_prefix_length=min_len, allow_broad=allow_broad))
             except Exception as e:
+                rir_failed.append(f"{registry}: {e}")
                 log_msg(f"Ошибка загрузки delegated-{registry} для {cc}: {e}", "WARN")
-        nets = delegated_nets
+        if rir_failed:
+            errors.append(f"5-RIR partial failure ({', '.join(rir_failed)})")
+            log_msg(f"Неполная загрузка 5 RIR для {cc} — last-good не перезаписывается", "WARN")
+        else:
+            nets = delegated_nets
 
     if nets:
         collapsed = list(ipaddress.collapse_addresses(nets))
         _atomic_write_text(cache_file, "\n".join(str(n) for n in collapsed) + "\n")
         return [str(n) for n in collapsed]
+
+    if force_download:
+        raise RuntimeError(f"All country sources failed for {cc}: {'; '.join(errors) or 'empty result'}")
 
     if os.path.exists(cache_file):
         with open(cache_file, "r", encoding="utf-8") as f:
@@ -540,7 +668,7 @@ def _get_configured_resolvers(settings: dict[str, str] | None = None) -> list[st
 
 
 def resolve_domain_ips(domain: str, resolvers: list[str] | None = None, include_www: bool = True) -> set[str]:
-    """Resolve raw A records for a domain across configured DNS servers."""
+    """Resolve raw A records for a domain across configured DNS servers with QPS limiting, failover, and TCP fallback."""
     d_clean = domain.strip().lower()
     if d_clean.startswith("http://") or d_clean.startswith("https://"):
         d_clean = urllib.parse.urlparse(d_clean).hostname or d_clean
@@ -565,12 +693,23 @@ def resolve_domain_ips(domain: str, resolvers: list[str] | None = None, include_
         res.timeout = 0.9
         res.lifetime = 1.4
         for sub in subdomains:
+            wait_s = _DNS_RATE_LIMITER.acquire()
+            res.lifetime = 1.4 + min(wait_s, 1.0)
             try:
                 ans = res.resolve(sub, "A")
                 for rdata in ans:
                     resolved_ips.add(rdata.to_text())
-            except Exception:
+            except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+                # Failover to next resolver (some resolvers return poisoned NXDOMAIN/NoAnswer)
                 continue
+            except Exception:
+                # Retry over TCP once if UDP timed out or truncated
+                try:
+                    ans = res.resolve(sub, "A", tcp=True)
+                    for rdata in ans:
+                        resolved_ips.add(rdata.to_text())
+                except Exception:
+                    continue
     return resolved_ips
 
 
@@ -640,15 +779,34 @@ def fetch_asn(asn_str: str, min_prefix_length: int | None = None, allow_broad: b
     if not asn_num:
         return []
     min_len = get_min_prefix_length() if min_prefix_length is None else min_prefix_length
-    url = f"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn_num}"
-    data = json.loads(_safe_http_get_text(url, timeout=8.0, validate_ssrf=False))
-    prefixes = []
-    for item in data.get("data", {}).get("prefixes", []):
-        p = item.get("prefix")
-        if p and ":" not in p:
-            net = is_valid_ipv4_net(p, min_prefix_length=min_len, allow_broad=allow_broad)
-            if net:
-                prefixes.append(net)
+    prefixes: list[ipaddress.IPv4Network] = []
+
+    try:
+        url = f"https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn_num}"
+        data = json.loads(_safe_http_get_text(url, timeout=8.0, validate_ssrf=False))
+        for item in data.get("data", {}).get("prefixes", []):
+            p = item.get("prefix")
+            if p and ":" not in p:
+                net = is_valid_ipv4_net(p, min_prefix_length=min_len, allow_broad=allow_broad)
+                if net:
+                    prefixes.append(net)
+    except Exception as exc:
+        log_msg(f"RIPEstat для AS{asn_num} недоступен ({exc}), пробуем RouteViews...", "WARN")
+
+    if not prefixes:
+        try:
+            rv_url = f"https://api.routeviews.org/asn/{asn_num}"
+            rv_data = json.loads(_safe_http_get_text(rv_url, timeout=10.0, validate_ssrf=False))
+            candidates = rv_data if isinstance(rv_data, list) else rv_data.get("prefixes", rv_data.get("data", []))
+            for item in candidates or []:
+                p = item.get("prefix") if isinstance(item, dict) else str(item)
+                if p and ":" not in p:
+                    net = is_valid_ipv4_net(p, min_prefix_length=min_len, allow_broad=allow_broad)
+                    if net:
+                        prefixes.append(net)
+        except Exception as exc:
+            log_msg(f"RouteViews для AS{asn_num} недоступен ({exc})", "WARN")
+
     return [str(n) for n in ipaddress.collapse_addresses(prefixes)]
 
 
@@ -722,6 +880,7 @@ def fetch_domain_list_url(
             seen_domains.add(d_clean)
             domains.append(d_clean)
             if len(domains) >= MAX_DOMAINS_PER_URL_LIST:
+                log_msg(f"Список доменов {url} обрезан до лимита {MAX_DOMAINS_PER_URL_LIST} доменов", "WARN")
                 break
 
     if domains:
@@ -788,6 +947,7 @@ def _collect_single_source(
     allow_broad: bool,
     resolvers: list[str],
     cache_ttl: int,
+    rir_cache: dict[str, str] | None = None,
 ) -> dict:
     s_id = int(src["id"])
     s_type = str(src["type"]).upper()
@@ -803,7 +963,11 @@ def _collect_single_source(
     try:
         if s_type == "COUNTRY":
             prefixes = fetch_country_prefixes(
-                s_val, force_download=force_download, min_prefix_length=min_prefix_length, allow_broad=allow_broad
+                s_val,
+                force_download=force_download,
+                min_prefix_length=min_prefix_length,
+                allow_broad=allow_broad,
+                rir_cache=rir_cache,
             )
             if not prefixes:
                 raise RuntimeError(f"Empty country list for {s_val}")
@@ -872,8 +1036,17 @@ def _collect_single_source(
     }
 
 
-def _resolve_exclusion_nets(exclusions: list[dict], resolvers: list[str]) -> list[dict]:
+def _resolve_exclusion_nets(
+    exclusions: list[dict],
+    resolvers: list[str],
+    cache_ttl: int | None = None,
+) -> tuple[list[dict], list[str]]:
+    """Resolve PREFIX and DOMAIN exclusions with persistent DNS cache fallback and fail-closed reporting."""
     resolved: list[dict] = []
+    failed: list[str] = []
+    now_ts = int(time.time())
+    ttl = max(60, cache_ttl if cache_ttl is not None else get_cache_max_age())
+
     for exc in exclusions:
         e_type = str(exc.get("type") or "PREFIX").upper()
         e_val = str(exc.get("value") or "").strip()
@@ -881,11 +1054,42 @@ def _resolve_exclusion_nets(exclusions: list[dict], resolvers: list[str]) -> lis
             continue
         nets: list[ipaddress.IPv4Network] = []
         if e_type == "DOMAIN":
-            ips = resolve_domain_ips(e_val, resolvers=resolvers)
-            for ip_str in ips:
+            d_clean = e_val.lower()
+            if d_clean.startswith("http://") or d_clean.startswith("https://"):
+                d_clean = urllib.parse.urlparse(d_clean).hostname or d_clean
+            d_clean = d_clean.rstrip(".")
+            fresh_ips = resolve_domain_ips(d_clean, resolvers=resolvers)
+            all_ips = set(fresh_ips)
+
+            conn = None
+            try:
+                conn = get_db()
+                with conn:
+                    for ip_str in fresh_ips:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO dns_cache (domain, ip, last_seen) VALUES (?, ?, ?)",
+                            (d_clean, ip_str, now_ts),
+                        )
+                    cutoff = now_ts - ttl
+                    rows = conn.execute(
+                        "SELECT ip FROM dns_cache WHERE domain = ? AND last_seen >= ?",
+                        (d_clean, cutoff),
+                    ).fetchall()
+                    for r in rows:
+                        all_ips.add(r["ip"])
+            except Exception:
+                pass
+            finally:
+                if conn:
+                    conn.close()
+
+            for ip_str in sorted(all_ips):
                 n = is_valid_ipv4_net(f"{ip_str}/32", min_prefix_length=1, allow_broad=True)
                 if n:
                     nets.append(n)
+            if not nets:
+                failed.append(f"{exc.get('name', e_val)} ({e_val})")
+                log_msg(f"Исключение DOMAIN «{exc.get('name', e_val)}» ({e_val}) не отрезолвилось и отсутствует в кеше — fail-closed", "ERROR")
         else:
             token = e_val if "/" in e_val else f"{e_val}/32"
             n = is_valid_ipv4_net(token, min_prefix_length=1, allow_broad=True)
@@ -901,7 +1105,7 @@ def _resolve_exclusion_nets(exclusions: list[dict], resolvers: list[str]) -> lis
                     "nets": nets,
                 }
             )
-    return resolved
+    return resolved, failed
 
 
 def build_candidate_snapshot(force_download: bool = False) -> dict:
@@ -921,16 +1125,23 @@ def build_candidate_snapshot(force_download: bool = False) -> dict:
     finally:
         conn.close()
 
-    min_len = max(1, min(32, int(settings.get("min_prefix_length", str(get_min_prefix_length())))))
+    try:
+        min_len = max(1, min(32, int(settings.get("min_prefix_length", str(get_min_prefix_length())))))
+    except ValueError:
+        min_len = get_min_prefix_length()
     allow_broad = settings.get("allow_broad_routes", "0") == "1"
     resolvers = _get_configured_resolvers(settings)
-    cache_ttl = int(settings.get("dns_cache_ttl_sec", "86400"))
+    try:
+        cache_ttl = max(60, min(604800, int(settings.get("dns_cache_ttl_sec", "86400"))))
+    except ValueError:
+        cache_ttl = 86400
 
-    exclusion_rules = _resolve_exclusion_nets(excl_rows, resolvers)
-    all_excl_nets = [n for rule in exclusion_rules for n in rule["nets"]]
+    exclusion_rules, exclusion_errors = _resolve_exclusion_nets(excl_rows, resolvers, cache_ttl=max(cache_ttl, get_cache_max_age()))
+    all_excl_nets = [n for rule in exclusion_rules for n in rule["nets"]] + _get_server_ip_networks()
 
+    rir_cache: dict[str, str] = {}
     source_results = [
-        _collect_single_source(src, force_download, min_len, allow_broad, resolvers, cache_ttl)
+        _collect_single_source(src, force_download, min_len, allow_broad, resolvers, cache_ttl, rir_cache=rir_cache)
         for src in sources_rows
     ]
 
@@ -1052,7 +1263,9 @@ def build_candidate_snapshot(force_download: bool = False) -> dict:
     t_elapsed = round(time.time() - t_start, 3)
 
     degraded_reasons = [f"{sr['name']}: {sr['error']}" for sr in source_results if sr["degraded"] or (sr["error"] and not sr["prefixes"])]
-    is_degraded = any(sr["degraded"] for sr in source_results) or any(sr["error"] and not sr["prefixes"] for sr in source_results)
+    if exclusion_errors:
+        degraded_reasons.append(f"Fail-closed DOMAIN exclusions: {', '.join(exclusion_errors)}")
+    is_degraded = bool(degraded_reasons)
 
     return {
         "generated_at": now_str,
@@ -1076,6 +1289,7 @@ def build_candidate_snapshot(force_download: bool = False) -> dict:
             }
             for r in exclusion_rules
         ],
+        "exclusion_errors": exclusion_errors,
         "degraded": is_degraded,
         "degraded_reasons": degraded_reasons,
         "stats": {
@@ -1090,55 +1304,81 @@ def build_candidate_snapshot(force_download: bool = False) -> dict:
     }
 
 
+def _update_source_statuses_in_db(source_results: list[dict], conn=None) -> None:
+    own = conn is None
+    if own:
+        conn = get_db()
+    try:
+        cur = conn.cursor()
+        for sr in source_results:
+            cur.execute(
+                """
+                UPDATE sources
+                SET prefix_count = ?, last_update = ?, status = ?, error = ?, degraded = ?, cached_at = COALESCE(?, cached_at)
+                WHERE id = ?
+                """,
+                (
+                    len(sr["prefixes"]),
+                    sr["last_update"],
+                    sr["status"],
+                    sr["error"],
+                    1 if sr["degraded"] else 0,
+                    sr["cached_at"],
+                    sr["id"],
+                ),
+            )
+        if own:
+            conn.commit()
+    finally:
+        if own:
+            conn.close()
+
+
 def _persist_snapshot_to_db(snapshot: dict, now_str: str) -> None:
+    now_unix = int(time.time())
     conn = get_db()
     try:
         with conn:
             cur = conn.cursor()
-            for sr in snapshot["source_results"]:
-                cur.execute(
-                    """
-                    UPDATE sources
-                    SET prefix_count = ?, last_update = ?, status = ?, error = ?, degraded = ?, cached_at = COALESCE(?, cached_at)
-                    WHERE id = ?
-                    """,
-                    (
-                        len(sr["prefixes"]),
-                        sr["last_update"],
-                        sr["status"],
-                        sr["error"],
-                        1 if sr["degraded"] else 0,
-                        sr["cached_at"],
-                        sr["id"],
-                    ),
-                )
+            _update_source_statuses_in_db(snapshot["source_results"], conn=conn)
 
-            existing_dates = {r[0]: r[1] for r in cur.execute("SELECT prefix, date_added FROM routes_index").fetchall()}
+            existing_meta = {
+                r[0]: (r[1], r[2])
+                for r in cur.execute("SELECT prefix, date_added, date_added_unix FROM routes_index").fetchall()
+            }
             new_prefixes = {e["prefix"] for e in snapshot["entries"]}
-            withdrawn = set(existing_dates.keys()) - new_prefixes
+            withdrawn = set(existing_meta.keys()) - new_prefixes
             if withdrawn:
                 cur.executemany("DELETE FROM routes_index WHERE prefix = ?", [(p,) for p in withdrawn])
 
-            rows_to_upsert = [
-                (
-                    e["prefix"],
-                    e["addresses_count"],
-                    e["addresses_formatted"],
-                    e["category"],
-                    e["community"],
-                    e["source_name"],
-                    existing_dates.get(e["prefix"], now_str),
-                    e["gateway"],
-                    e["is_custom"],
+            rows_to_upsert = []
+            for e in snapshot["entries"]:
+                prev_date, prev_unix = existing_meta.get(e["prefix"], (now_str, now_unix))
+                try:
+                    net_int = int(ipaddress.IPv4Network(e["prefix"]).network_address)
+                except Exception:
+                    net_int = 0
+                rows_to_upsert.append(
+                    (
+                        e["prefix"],
+                        e["addresses_count"],
+                        e["addresses_formatted"],
+                        e["category"],
+                        e["community"],
+                        e["source_name"],
+                        prev_date or now_str,
+                        int(prev_unix or now_unix),
+                        net_int,
+                        e["gateway"],
+                        e["is_custom"],
+                    )
                 )
-                for e in snapshot["entries"]
-            ]
             if rows_to_upsert:
                 cur.executemany(
                     """
                     INSERT OR REPLACE INTO routes_index
-                    (prefix, addresses_count, addresses_formatted, category, community, source_name, date_added, gateway, is_custom)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (prefix, addresses_count, addresses_formatted, category, community, source_name, date_added, date_added_unix, network_int, gateway, is_custom)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     rows_to_upsert,
                 )
@@ -1211,26 +1451,49 @@ def apply_snapshot(snapshot: dict, force_reload: bool = False) -> dict:
     live_count = bird_route_count()
     expected_count = len(snapshot["prefixes"])
 
-    # No-op short-circuit: eliminate pointless SQLite writes & BIRD reloads when routes are unchanged
+    # Fail-closed guard: never apply a snapshot if any enabled DOMAIN exclusion resolved to 0 IPs with no valid cache
+    excl_errors = snapshot.get("exclusion_errors") or []
+    if excl_errors and prev_sha and os.path.exists(last_good_conf_path):
+        err_msg = f"Fail-closed: DOMAIN exclusion resolution failed ({', '.join(excl_errors)}); keeping last-good snapshot"
+        conn = get_db()
+        try:
+            with conn:
+                _update_source_statuses_in_db(snapshot["source_results"], conn=conn)
+                conn.execute(
+                    "UPDATE stats SET degraded = 1, degraded_reason = ? WHERE id = 1",
+                    (err_msg,),
+                )
+        finally:
+            conn.close()
+        log_msg(err_msg, "ERROR")
+        return {"changed": False, "final_count": live_count, "degraded": True, "error": err_msg}
+
+    # No-op short-circuit: eliminate pointless SQLite writes & BIRD reloads when routes are unchanged (even in degraded mode)
     if (
         not force_reload
         and prev_sha == snapshot["routes_sha256"]
         and current_disk_sha == snapshot["routes_sha256"]
         and live_count == expected_count
-        and not snapshot["degraded"]
     ):
-        if confirmed and confirmed.get("anomaly"):
+        degraded_reason = "; ".join(snapshot.get("degraded_reasons") or [])
+        conn = get_db()
+        try:
+            with conn:
+                _update_source_statuses_in_db(snapshot["source_results"], conn=conn)
+                conn.execute(
+                    "UPDATE stats SET degraded = ?, degraded_reason = ? WHERE id = 1",
+                    (1 if snapshot["degraded"] else 0, degraded_reason),
+                )
+                if not snapshot["degraded"] and confirmed and confirmed.get("anomaly"):
+                    conn.execute("UPDATE stats SET anomaly = 0, anomaly_reason = '', route_delta_pct = 0.0 WHERE id = 1")
+        finally:
+            conn.close()
+        if not snapshot["degraded"] and confirmed and confirmed.get("anomaly"):
             confirmed["anomaly"] = False
             confirmed["anomaly_reason"] = ""
             confirmed["route_delta_pct"] = 0.0
             _atomic_write_json(confirmed_path, confirmed)
-            conn = get_db()
-            try:
-                with conn:
-                    conn.execute("UPDATE stats SET anomaly = 0, anomaly_reason = '', route_delta_pct = 0.0 WHERE id = 1")
-            finally:
-                conn.close()
-        return {"changed": False, "final_count": expected_count, "degraded": False}
+        return {"changed": False, "final_count": expected_count, "degraded": bool(snapshot["degraded"])}
 
     # Detect unexpected route jumps/drops (>= +-40%) when source configuration did not change
     curr_fp = snapshot.get("config_fingerprint")
@@ -1256,6 +1519,7 @@ def apply_snapshot(snapshot: dict, force_reload: bool = False) -> dict:
             conn = get_db()
             try:
                 with conn:
+                    _update_source_statuses_in_db(snapshot["source_results"], conn=conn)
                     conn.execute(
                         "UPDATE stats SET degraded = 1, degraded_reason = ? WHERE id = 1",
                         (err_msg,),
@@ -1594,41 +1858,66 @@ def search_routes_in_cache(
 ) -> dict:
     page = max(1, int(page))
     limit = max(1, min(200, int(limit)))
+    q_clean = (query or "").strip()
+
+    # Check if query is an exact IPv4 or CIDR for containment/overlap matching
+    cidr_query: ipaddress.IPv4Network | None = None
+    if q_clean:
+        try:
+            cidr_query = ipaddress.IPv4Network(q_clean if "/" in q_clean else f"{q_clean}/32", strict=False)
+        except ValueError:
+            cidr_query = None
+
     conn = get_db()
     try:
-        base_where = ""
-        params: list = []
-        if query:
-            q_clean = query.strip()
-            base_where = "WHERE (prefix LIKE ? OR category LIKE ? OR source_name LIKE ? OR community LIKE ? OR gateway LIKE ?)"
-            q_like = f"%{q_clean}%"
-            params = [q_like, q_like, q_like, q_like, q_like]
-
-        total = conn.execute(f"SELECT COUNT(*) FROM routes_index {base_where}", params).fetchone()[0]
         order = "ASC" if sort_order.lower() == "asc" else "DESC"
-
         if sort_by == "date":
-            date_expr = "(SUBSTR(date_added, 7, 4) || '-' || SUBSTR(date_added, 4, 2) || '-' || SUBSTR(date_added, 1, 2) || ' ' || SUBSTR(date_added, 13))"
-            order_clause = f"ORDER BY is_custom DESC, {date_expr} {order}, prefix ASC"
+            order_clause = f"ORDER BY is_custom DESC, date_added_unix {order}, network_int ASC, prefix ASC"
         elif sort_by == "prefix":
-            order_clause = f"ORDER BY prefix {order}"
+            order_clause = f"ORDER BY network_int {order}, prefix {order}"
         elif sort_by == "addresses":
-            order_clause = f"ORDER BY addresses_count {order}, prefix ASC"
+            order_clause = f"ORDER BY addresses_count {order}, network_int ASC"
         elif sort_by == "category":
-            order_clause = f"ORDER BY category {order}, prefix ASC"
+            order_clause = f"ORDER BY category {order}, network_int ASC"
         elif sort_by == "community":
-            order_clause = f"ORDER BY community {order}, prefix ASC"
+            order_clause = f"ORDER BY community {order}, network_int ASC"
         else:
-            order_clause = "ORDER BY is_custom DESC, prefix ASC"
+            order_clause = "ORDER BY is_custom DESC, network_int ASC, prefix ASC"
 
-        offset = (page - 1) * limit
-        rows = conn.execute(
-            f"""
-            SELECT prefix, addresses_count, addresses_formatted, category, community, source_name, date_added, gateway, is_custom
-            FROM routes_index {base_where} {order_clause} LIMIT ? OFFSET ?
-            """,
-            params + [limit, offset],
-        ).fetchall()
+        if cidr_query is not None:
+            all_rows = conn.execute(
+                f"""
+                SELECT prefix, addresses_count, addresses_formatted, category, community, source_name, date_added, gateway, is_custom
+                FROM routes_index {order_clause}
+                """
+            ).fetchall()
+            matched = []
+            for r in all_rows:
+                try:
+                    if ipaddress.IPv4Network(r["prefix"]).overlaps(cidr_query):
+                        matched.append(r)
+                except ValueError:
+                    continue
+            total = len(matched)
+            offset = (page - 1) * limit
+            rows = matched[offset : offset + limit]
+        else:
+            base_where = ""
+            params: list = []
+            if q_clean:
+                base_where = "WHERE (prefix LIKE ? OR category LIKE ? OR source_name LIKE ? OR community LIKE ? OR gateway LIKE ?)"
+                q_like = f"%{q_clean}%"
+                params = [q_like, q_like, q_like, q_like, q_like]
+
+            total = conn.execute(f"SELECT COUNT(*) FROM routes_index {base_where}", params).fetchone()[0]
+            offset = (page - 1) * limit
+            rows = conn.execute(
+                f"""
+                SELECT prefix, addresses_count, addresses_formatted, category, community, source_name, date_added, gateway, is_custom
+                FROM routes_index {base_where} {order_clause} LIMIT ? OFFSET ?
+                """,
+                params + [limit, offset],
+            ).fetchall()
     finally:
         conn.close()
 
@@ -1649,32 +1938,40 @@ def search_routes_in_cache(
 
 
 def export_mikrotik_rsc(list_name: str = "autobgpfeed") -> str:
-    """Export confirmed active prefixes as an idempotent RouterOS Address List .rsc script."""
+    """Export confirmed active prefixes as a safe, idempotent RouterOS Address List .rsc script (CRLF)."""
     clean_name = (list_name or "").strip()
     if not LIST_NAME_RE.fullmatch(clean_name):
         raise ValueError("Имя списка должно содержать 1–64 символа: латиница, цифры, _ . -")
 
-    confirmed = _read_json(os.path.join(get_data_dir(), "confirmed_snapshot.json"))
-    prefixes = confirmed.get("prefixes", []) if confirmed else []
-    if not prefixes:
-        conn = get_db()
-        try:
-            prefixes = [r[0] for r in conn.execute("SELECT prefix FROM routes_index ORDER BY prefix ASC").fetchall()]
-        finally:
-            conn.close()
+    with _REBUILD_LOCK:
+        confirmed = _read_json(os.path.join(get_data_dir(), "confirmed_snapshot.json"))
+        prefixes = confirmed.get("prefixes", []) if confirmed else []
+        if not prefixes:
+            conn = get_db()
+            try:
+                prefixes = [r[0] for r in conn.execute("SELECT prefix FROM routes_index ORDER BY network_int ASC, prefix ASC").fetchall()]
+            finally:
+                conn.close()
 
     if not prefixes:
         raise RuntimeError("Нет подтверждённых маршрутов для экспорта")
 
+    gen_tag = f"autobgpfeed:managed:{int(time.time())}"
     lines = [
-        "# AutoBgpFeed v2 MikroTik Address List Export",
+        "# AutoBgpFeed v2 MikroTik Address List Export (idempotent add-or-update)",
         f"# Generated: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Total: {len(prefixes)}",
-        f'/ip firewall address-list remove [find list="{clean_name}" comment~"^autobgpfeed:managed:"]',
         "/ip firewall address-list",
     ]
     for p in prefixes:
-        lines.append(f'add list="{clean_name}" address={p} comment="autobgpfeed:managed:{p}"')
-    return "\n".join(lines) + "\n"
+        addr = p[:-3] if p.endswith("/32") else p
+        lines.append(
+            f':if ([:len [find list="{clean_name}" address={addr}]] = 0) '
+            f'do={{ add list="{clean_name}" address={addr} comment="{gen_tag}" }} '
+            f'else={{ set [find list="{clean_name}" address={addr} comment~"^autobgpfeed:managed:"] comment="{gen_tag}" }}'
+        )
+    # Remove only stale managed entries AFTER upserting all active prefixes (preserves manual entries & avoids empty window)
+    lines.append(f'remove [find list="{clean_name}" comment~"^autobgpfeed:managed:" comment!="{gen_tag}"]')
+    return "\r\n".join(lines) + "\r\n"
 
 
 def export_config_backup() -> dict:
@@ -1760,6 +2057,75 @@ def save_revision(action: str, details: str = "", conn=None) -> int:
             conn.close()
 
 
+def _validate_and_clamp_settings(raw_settings: dict) -> dict[str, str]:
+    """Validate and clamp imported/restored settings to prevent corrupted values from breaking rebuilds."""
+    validated: dict[str, str] = {}
+    for k, v in raw_settings.items():
+        if k not in DEFAULT_SETTINGS:
+            continue
+        sval = str(v).strip()
+        if k == "min_prefix_length":
+            try:
+                validated[k] = str(max(1, min(32, int(sval))))
+            except ValueError:
+                raise ValueError(f"Некорректное значение min_prefix_length: {v}")
+        elif k == "allow_broad_routes":
+            validated[k] = "1" if sval == "1" else "0"
+        elif k == "update_interval_sec":
+            try:
+                validated[k] = str(max(60, min(86400, int(sval))))
+            except ValueError:
+                raise ValueError(f"Некорректное значение update_interval_sec: {v}")
+        elif k == "dns_cache_ttl_sec":
+            try:
+                validated[k] = str(max(60, min(604800, int(sval))))
+            except ValueError:
+                raise ValueError(f"Некорректное значение dns_cache_ttl_sec: {v}")
+        elif k == "last_country_refresh_ts":
+            try:
+                validated[k] = str(max(0, int(sval)))
+            except ValueError:
+                validated[k] = "0"
+        elif k == "default_gateway":
+            gw = re.sub(r"[^A-Za-z0-9_.-]", "", sval)
+            if not gw:
+                raise ValueError(f"Некорректное значение default_gateway: {v}")
+            validated[k] = gw
+        elif k == "dns_resolvers":
+            parts = [p.strip() for p in re.split(r"[\s,;]+", sval) if p.strip()]
+            valid_ips = []
+            for p in parts:
+                try:
+                    ipaddress.IPv4Address(p)
+                    valid_ips.append(p)
+                except ValueError:
+                    continue
+            if not valid_ips:
+                raise ValueError(f"Некорректный список dns_resolvers: {v}")
+            validated[k] = ",".join(valid_ips)
+        elif k == "vpn_profiles":
+            try:
+                parsed = json.loads(sval) if isinstance(v, str) else v
+                if not isinstance(parsed, list) or not parsed:
+                    raise ValueError("vpn_profiles must be a non-empty list")
+                cleaned_profiles = []
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        raise ValueError("vpn_profiles item must be an object")
+                    name_c = re.sub(r"[^A-Za-z0-9_.-]", "", str(item.get("name") or "").strip())
+                    comm_c = str(item.get("community") or "").strip()
+                    label_c = str(item.get("label") or name_c).strip()
+                    if not name_c or not re.fullmatch(r"\d+:\d+", comm_c):
+                        raise ValueError(f"Некорректный vpn_profile: {item}")
+                    cleaned_profiles.append({"name": name_c, "community": comm_c, "label": label_c})
+                validated[k] = json.dumps(cleaned_profiles, ensure_ascii=False)
+            except Exception as exc:
+                raise ValueError(f"Некорректный формат vpn_profiles: {exc}")
+        else:
+            validated[k] = sval
+    return validated
+
+
 def _apply_config_payload(data: dict, action_label: str) -> None:
     if not isinstance(data, dict) or not isinstance(data.get("sources"), list) or not isinstance(data.get("exclusions"), list):
         raise ValueError("Некорректный формат конфигурации (ожидаются sources и exclusions)")
@@ -1771,6 +2137,7 @@ def _apply_config_payload(data: dict, action_label: str) -> None:
     for ex in data["exclusions"]:
         if not isinstance(ex, dict) or not ex.get("name") or not ex.get("value"):
             raise ValueError(f"Некорректное исключение в бэкапе: {ex}")
+    validated_settings = _validate_and_clamp_settings(data["settings"]) if isinstance(data.get("settings"), dict) else {}
 
     conn = get_db()
     try:
@@ -1806,10 +2173,8 @@ def _apply_config_payload(data: dict, action_label: str) -> None:
                         1 if ex.get("enabled", 1) else 0,
                     ),
                 )
-            if isinstance(data.get("settings"), dict):
-                for k, v in data["settings"].items():
-                    if k in DEFAULT_SETTINGS:
-                        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, str(v)))
+            for k, v in validated_settings.items():
+                conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, v))
     finally:
         conn.close()
 
@@ -1849,7 +2214,7 @@ def universal_inspect(query: str) -> dict:
         query = urllib.parse.urlparse(query).hostname or query
 
     q_low = query.lower()
-    if q_low in COUNTRY_MAP or (len(q_low) == 2 and q_low.isalpha()):
+    if q_low in COUNTRY_MAP:
         iso_code, nice_name, iso_num = resolve_country_input(query)
         prefixes = fetch_country_prefixes(iso_code, force_download=False)
         prefix_details = []

@@ -39,9 +39,25 @@ class LoginRateLimiter:
                 del self._locked_until[ip]
             return False, 0
 
+    def _prune(self, ts: float) -> None:
+        expired_locks = [ip for ip, until in self._locked_until.items() if until <= ts]
+        for ip in expired_locks:
+            self._locked_until.pop(ip, None)
+        cutoff = ts - self.window_seconds
+        stale_ips = []
+        for ip, dq in self._attempts.items():
+            while dq and dq[0] < cutoff:
+                dq.popleft()
+            if not dq:
+                stale_ips.append(ip)
+        for ip in stale_ips:
+            self._attempts.pop(ip, None)
+
     def record_failure(self, ip: str, now: float | None = None) -> tuple[bool, int]:
         ts = time.time() if now is None else now
         with self._lock:
+            if len(self._attempts) > 512 or len(self._locked_until) > 512:
+                self._prune(ts)
             dq = self._attempts.setdefault(ip, deque())
             cutoff = ts - self.window_seconds
             while dq and dq[0] < cutoff:
@@ -91,9 +107,16 @@ def get_session_secret() -> str:
         return val
 
 
+def _trust_proxy_headers() -> bool:
+    raw = os.environ.get("TRUST_PROXY_HEADERS")
+    if raw is not None:
+        return raw.strip() == "1"
+    web_bind = os.environ.get("WEB_BIND", "127.0.0.1").strip()
+    return web_bind in ("127.0.0.1", "localhost", "::1")
+
+
 def get_client_ip(request: Request) -> str:
-    trust_proxy = os.environ.get("TRUST_PROXY_HEADERS", "1") == "1"
-    if trust_proxy:
+    if _trust_proxy_headers():
         cf_ip = request.headers.get("cf-connecting-ip", "").strip()
         if cf_ip:
             return cf_ip
@@ -108,7 +131,7 @@ def get_client_ip(request: Request) -> str:
 def is_https_request(request: Request) -> bool:
     if request.url.scheme == "https":
         return True
-    if os.environ.get("TRUST_PROXY_HEADERS", "1") == "1":
+    if _trust_proxy_headers():
         proto = request.headers.get("x-forwarded-proto", "").lower()
         if proto == "https":
             return True

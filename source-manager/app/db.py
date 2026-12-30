@@ -6,11 +6,17 @@ import os
 import secrets
 import sqlite3
 
-DEFAULT_VPN_PROFILES = [
-    {"name": "wireguard1", "community": "65000:1000", "label": "Primary VPN (wireguard1)"},
-    {"name": "wireguard2", "community": "65000:102", "label": "Secondary VPN (wireguard2)"},
-    {"name": "wireguard3", "community": "65000:103", "label": "VPN Tunnel 3 (wireguard3)"},
-]
+def get_default_vpn_profiles(asn: str | int | None = None, default_gateway: str = "wireguard1") -> list[dict[str, str]]:
+    asn_str = str(asn if asn is not None else os.environ.get("SERVER_ASN", "65000")).strip() or "65000"
+    gw = (default_gateway or "wireguard1").strip() or "wireguard1"
+    return [
+        {"name": gw, "community": f"{asn_str}:1000", "label": f"Primary VPN ({gw})"},
+        {"name": "wireguard2", "community": f"{asn_str}:102", "label": "Secondary VPN (wireguard2)"},
+        {"name": "wireguard3", "community": f"{asn_str}:103", "label": "VPN Tunnel 3 (wireguard3)"},
+    ]
+
+
+DEFAULT_VPN_PROFILES = get_default_vpn_profiles("65000", "wireguard1")
 
 DEFAULT_SETTINGS = {
     "default_gateway": "wireguard1",
@@ -20,6 +26,7 @@ DEFAULT_SETTINGS = {
     "dns_resolvers": "1.1.1.1,8.8.8.8,9.9.9.9,208.67.222.222",
     "dns_cache_ttl_sec": "86400",
     "vpn_profiles": json.dumps(DEFAULT_VPN_PROFILES),
+    "last_country_refresh_ts": "0",
 }
 
 
@@ -216,11 +223,16 @@ def init_db() -> None:
             _ensure_column(cursor, "stats", "anomaly_reason", "TEXT DEFAULT ''")
 
             _ensure_column(cursor, "revisions", "config_json", "TEXT")
+            _ensure_column(cursor, "routes_index", "date_added_unix", "INTEGER DEFAULT 0")
+            _ensure_column(cursor, "routes_index", "network_int", "INTEGER DEFAULT 0")
 
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_routes_category ON routes_index(category)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_routes_addresses ON routes_index(addresses_count)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_routes_date ON routes_index(date_added)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_routes_date_unix ON routes_index(date_added_unix)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_routes_net_int ON routes_index(network_int)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_routes_custom ON routes_index(is_custom)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_dns_cache_last_seen ON dns_cache(last_seen)")
 
             # Seed default RU source only if sources table is completely empty
             cursor.execute("SELECT COUNT(*) FROM sources")
@@ -240,7 +252,11 @@ def init_db() -> None:
                     "INSERT INTO stats (id, last_gen_time, gen_duration, final_count) VALUES (1, '—', '—', 0)"
                 )
 
-            for key, val in DEFAULT_SETTINGS.items():
+            default_settings = dict(DEFAULT_SETTINGS)
+            default_settings["vpn_profiles"] = json.dumps(
+                get_default_vpn_profiles(os.environ.get("SERVER_ASN", "65000"), default_settings["default_gateway"])
+            )
+            for key, val in default_settings.items():
                 cursor.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (key, val))
 
             # Seed initial admin user ONLY if users table is empty (never re-seed hardcoded defaults)
